@@ -1,5 +1,5 @@
 """Проверка без интернета: python test_music.py"""
-import json, sys, tempfile
+import json, os, sys, tempfile
 from pathlib import Path
 
 import mutagen
@@ -150,5 +150,84 @@ with tempfile.TemporaryDirectory() as d:
     assert tags.getall("APIC")
     rep = (Path(d) / "OG Buda/Отчёт.txt").read_text(encoding="utf-8-sig")
     assert "Собрано 1 из 2" in rep
+
+# расширенные проверки hitmo_pick: годы в названии, пробелы в имени артиста, допуск длительности, отсев remix/slowed
+extra_candidates = [
+    {"id": 10, "artist": "163 ON MY NECK", "title": "Жмурки (2023)", "version": "", "duration": 140, "bitrate": 320, "size": 5000000, "download": "https://d1.hitmo.net/10.mp3"},
+    {"id": 11, "artist": "OG Buda", "title": "Сонный [2022]", "version": "", "duration": 130, "bitrate": 256, "size": 4000000, "download": "https://d1.hitmo.net/11.mp3"},
+    {"id": 12, "artist": "OG Buda", "title": "Сонный", "version": "Slowed", "duration": 120, "bitrate": 320, "size": 4100000, "download": "https://d1.hitmo.net/12.mp3"},
+    {"id": 13, "artist": "OG Buda", "title": "Радиотрек", "version": "Radio Edit", "duration": 150, "bitrate": 320, "size": 4500000, "download": "https://d1.hitmo.net/13.mp3"},
+    {"id": 14, "artist": "OG Buda", "title": "Радиотрек", "version": "", "duration": 150, "bitrate": 192, "size": 3000000, "download": "https://d1.hitmo.net/14.mp3"},
+]
+assert m.hitmo_pick("163ONMYNECK", track(1, "Жмурки", 140, "163ONMYNECK"), extra_candidates)["id"] == 10
+assert m.hitmo_pick("OG Buda", track(1, "Сонный", 120), extra_candidates)["id"] == 11  # ±10с ок, Slowed отсеян
+assert m.hitmo_pick("OG Buda", track(1, "Радиотрек", 150), extra_candidates)["id"] == 14  # оригинал выше Radio Edit
+
+# load_env не перезаписывает уже установленные переменные
+with tempfile.TemporaryDirectory() as d:
+    env_file = Path(d) / ".env"
+    env_file.write_text('# коммент\nTEST_TG_A="from_file"\nTEST_TG_B=file_val\n', encoding="utf-8")
+    os.environ["TEST_TG_B"] = "existing"
+    os.environ.pop("TEST_TG_A", None)
+    m.load_env(env_file)
+    assert os.environ["TEST_TG_A"] == "from_file" and os.environ["TEST_TG_B"] == "existing"
+    os.environ.pop("TEST_TG_A", None)
+    os.environ.pop("TEST_TG_B", None)
+
+# ai_enrich_artist подставляет настоящего артиста, а не название трека, и считает только добавленные
+m.ai_find_missing_tracks = lambda artist, model="": [
+    {"title": "Вода", "type": "сингл", "year": 2023},      # дубль
+    {"title": "Редкий трек", "type": "демка", "year": 2022},  # без поля artist
+]
+enriched = m.ai_enrich_artist("OG Buda", [release("single", "Вода", "2023-01-01", track(1, "Вода", 150))])
+assert len(enriched) == 2 and enriched[1]["tracks"][0]["artist"] == "OG Buda"
+
+# MusicBrainz парсинг фитов (без сети)
+mb_recs = [
+    {
+        "id": "rec-1",
+        "title": "Гостевой куплет",
+        "length": 160000,
+        "first-release-date": "2022-05-01",
+        "artist-credit": [{"name": "MAYOT"}, {"name": "OG Buda"}],
+        "releases": [{"title": "Чужой альбом", "date": "2022-05-01"}],
+    },
+    {
+        "id": "rec-2",
+        "title": "Чужой трек",
+        "length": 140000,
+        "artist-credit": [{"name": "Совсем Другой"}],
+        "releases": [],
+    },
+]
+mb_parsed = m.musicbrainz_parse_recordings("OG Buda", mb_recs)
+assert len(mb_parsed) == 1 and mb_parsed[0]["kind"] == "feat" and mb_parsed[0]["tracks"][0]["title"] == "Гостевой куплет"
+
+# кэш дискографии и точная статистика с параллельной загрузкой и дублями
+with tempfile.TemporaryDirectory() as d:
+    m.ROOT, m.INBOX, m.CACHE_DIR = Path(d), Path(d) / "Входящие", Path(d) / ".cache"
+    m.INBOX.mkdir()
+    dup_releases = [
+        release("album", "АЛЬБОМ 1", "2023-01-01", track(1, "Вода", 177), track(2, "Пропавший", 180)),
+        release("album", "АЛЬБОМ 2", "2024-01-01", track(1, "Вода", 177)),  # дубль трека "Вода"
+    ]
+    m._save_discography_cache("OG Buda", "OG Buda", dup_releases, use_mb=False)
+    loaded_artist, loaded_rels = m._load_discography_cache("OG Buda", use_mb=False)
+    assert loaded_artist == "OG Buda" and len(loaded_rels) == 2
+    assert m._load_discography_cache("OG Buda", use_mb=True) is None  # без mb не отдаётся когда запрошен mb
+
+    events = []
+    m.hitmo_search = lambda q: fake_list if "вода" in q.lower() else []
+    m.hitmo_lyrics = lambda tid: "Текст" if tid == 2 else ""
+    m.lyrics = lambda t: ("", "")
+    st = m.download_missing(
+        "OG Buda",
+        dup_releases,
+        source="hitmo",
+        workers=2,
+        on_progress=lambda ev, stats, msg: events.append((ev, stats)),
+    )
+    assert st["total"] == 3 and st["downloaded"] == 1 and st["reused"] == 1 and st["not_found"] == 1 and st["have"] == 2, st
+    assert any(ev == "track" for ev, _ in events)
 
 print("Всё в порядке")
